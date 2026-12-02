@@ -1,5 +1,5 @@
 """
-Pipeline 2 - Best-value bundles per genre  (silver -> gold)
+Pipeline 2: Best-value bundles per genre  (silver -> gold)
 
 Sources : BigQuery dataset.bundle_items_clean, dataset.games_clean   (written by pipeline0_clean.py)
 Process : join bundle items with games (normal store price) -> aggregate per bundle (savings)
@@ -29,12 +29,12 @@ def run_job(project_id, bucket, dataset, top_n):
         .select(F.col("id").alias("game_id"), F.col("price").alias("list_price"))
 
     # Transform
-    # 1 value of each item = normal store price, or the bundle's item price if unknown
+    # value of each item = normal store price, or the bundle's item price if unknown
     items_priced = (items.join(games, items["item_id"] == games["game_id"], "left")
                     .withColumn("item_value",
                                 F.coalesce("list_price", "item_discounted_price")))
 
-    # 2 aggregate per bundle
+    # aggregate per bundle
     per_bundle = (items_priced
                   .groupBy("bundle_id", "bundle_name", "bundle_price", "bundle_final_price")
                   .agg(F.countDistinct("item_id").alias("num_games"),
@@ -43,14 +43,14 @@ def run_job(project_id, bucket, dataset, top_n):
                   .withColumn("savings", F.round(F.col("separate_total") - F.col("bundle_final_price"), 2))
                   .withColumn("savings_pct", F.round(F.col("savings") / F.col("separate_total") * 100, 1)))
 
-    # 3 main genre of a bundle = most frequent genre among its games (window #1)
+    # main genre of a bundle = most frequent genre among its games (window #1)
     genre_counts = (items.select("bundle_id", F.explode("item_genres").alias("genre"))
                     .groupBy("bundle_id", "genre").agg(F.count("*").alias("n")))
     w_main = Window.partitionBy("bundle_id").orderBy(F.desc("n"), "genre")
     main_genre = (genre_counts.withColumn("r", F.row_number().over(w_main))
                   .where(F.col("r") == 1).select("bundle_id", F.col("genre").alias("main_genre")))
 
-    # 4 rank bundles inside each main genre by savings % (window #2)
+    # rank bundles inside each main genre by savings % (window #2)
     w_rank = Window.partitionBy("main_genre").orderBy(F.desc("savings_pct"), F.desc("savings"))
     result = (per_bundle.join(main_genre, "bundle_id", "inner")
               .withColumn("rank_in_genre", F.row_number().over(w_rank))

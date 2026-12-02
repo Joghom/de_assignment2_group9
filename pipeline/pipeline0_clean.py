@@ -1,5 +1,5 @@
 """
-Pipeline 0 - Data cleaning (bronze -> silver)
+Pipeline 0: Data cleaning (bronze -> silver)
 
 Reads the RAW tables loaded with `bq load` and writes CLEANED tables that
 pipelines 1 and 2 use. Also appends row counts to dataset.data_quality_log.
@@ -7,7 +7,7 @@ pipelines 1 and 2 use. Also appends row counts to dataset.data_quality_log.
   raw (bronze)        cleaned (silver)
   dataset.games    -> dataset.games_clean
   dataset.reviews  -> dataset.reviews_clean
-  dataset.bundles  -> dataset.bundle_items_clean   (one row per game in a bundle)
+  dataset.bundles  -> dataset.bundle_items_clean
 
 Cleaning rules
   games   : trim text, empty text -> NULL, drop rows without id, remove duplicate ids
@@ -42,15 +42,27 @@ def clean_text(c):
 
 
 def clean_array(c):
-    """trim every element and drop empty ones"""
-    return F.filter(F.transform(c, lambda x: F.trim(x)), lambda x: x != "")
-
+    """Trim every element and remove empty or null values."""
+    return F.filter(
+        F.transform(
+            c.cast("array<string>"),
+            lambda x: F.trim(x)
+        ),
+        lambda x: (x.isNotNull()) & (x != "")
+    )
 
 def parse_price(c):
-    """'Free to Play' -> 0.0, '$1,234.56' -> 1234.56, anything else -> NULL"""
+    """'Free to Play' -> 0.0, '$1,234.56' -> 1234.56, invalid values -> NULL"""
     s = F.lower(F.trim(c.cast("string")))
-    return (F.when(s.contains("free"), F.lit(0.0))
-            .otherwise(F.regexp_replace(s, r"[^0-9.]", "").cast("double")))
+    cleaned = F.regexp_replace(s, r"[^0-9.]", "")
+
+    return (
+        F.when(s.contains("free"), F.lit(0.0))
+         .otherwise(
+             F.when(cleaned == "", None)
+              .otherwise(cleaned.cast("double"))
+         )
+    )
 
 
 def clean_games(raw):
@@ -64,8 +76,8 @@ def clean_games(raw):
         clean_array(F.col("specs")).alias("specs"),
         parse_price(F.col("price")).alias("price"),
         parse_price(F.col("discount_price")).alias("discount_price"),
-        F.to_date(F.col("release_date").cast("string")).alias("release_date"),
-        F.col("metascore").cast("string").cast("int").alias("metascore"),
+        F.expr("try_cast(release_date AS DATE)").alias("release_date"),
+        F.expr("try_cast(metascore AS INT)").alias("metascore"),
         clean_text(F.col("sentiment")).alias("sentiment"),
         F.col("early_access").cast("boolean").alias("early_access"),
     ).where(F.col("id").isNotNull())
@@ -149,8 +161,13 @@ def run_job(project_id, bucket, dataset):
         return spark.read.format("bigquery").load(f"{project_id}.{dataset}.{table}")
 
     def write(df, table, mode="overwrite"):
-        df.write.format("bigquery").option("table", f"{project_id}.{dataset}.{table}") \
-            .mode(mode).save()
+        target = f"{project_id}.{dataset}.{table}"
+
+        df.write.format("bigquery") \
+            .option("table", target) \
+            .option("writeMethod", "direct") \
+            .mode(mode) \
+            .save()
 
     games_raw, reviews_raw, bundles_raw = read("games"), read("reviews"), read("bundles")
 
@@ -162,7 +179,7 @@ def run_job(project_id, bucket, dataset):
     write(reviews_clean, "reviews_clean")
     write(bundle_items_clean, "bundle_items_clean")
 
-    # data quality log
+    # ---------- data quality log ----------
     run_ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
     stats = [
         ("games", games_raw.count(), read("games_clean").count()),

@@ -1,9 +1,10 @@
 """
-Pipeline 1 - Top games per genre by review activity  (silver -> gold)
+Pipeline 1: Top games per genre by review activity  (silver -> gold)
 
 Sources : BigQuery dataset.reviews_clean, dataset.games_clean   (written by pipeline0_clean.py)
 Process : aggregate reviews per game -> join with games -> explode genres
-          -> window: rank games inside each genre -> keep top N
+          -> window: assign each game to one genre (where its share is largest)
+          -> window: rank games inside each genre -> keep top N (each game appears once)
 Sink    : BigQuery dataset.genre_top_games
 
 Question: "For each genre, which games get the most reviews, how long do their
@@ -28,7 +29,7 @@ def run_job(project_id, bucket, dataset, top_n):
     games = spark.read.format("bigquery").load(f"{project_id}.{dataset}.games_clean")
 
     # Transform
-    # 1 aggregate per game first (shrinks the data before the join)
+    # aggregate per game first (shrinks the data before the join)
     per_game = (reviews.groupBy("product_id")
                 .agg(F.count("*").alias("num_reviews"),
                      F.round(F.avg("hours"), 1).alias("avg_hours_played"),
@@ -36,22 +37,32 @@ def run_job(project_id, bucket, dataset, top_n):
                      F.min("review_date").alias("first_review"),
                      F.max("review_date").alias("last_review")))
 
-    # 2 join with games, one row per genre
+    # join with games, one row per genre
     joined = (per_game.join(games, per_game["product_id"] == games["id"], "inner")
               .where(F.size("genres") > 0)
               .select("id", "app_name", "price", F.explode("genres").alias("genre"),
                       "num_reviews", "avg_hours_played", "avg_review_length",
                       "first_review", "last_review"))
 
-    # 3 window functions: rank inside the genre + genre totals
-    w_rank = Window.partitionBy("genre").orderBy(F.desc("num_reviews"), F.desc("avg_hours_played"))
+    # genre totals over ALL games tagged with the genre (true size of the genre)
     w_genre = Window.partitionBy("genre")
+    with_share = (joined
+                  .withColumn("genre_total_reviews", F.sum("num_reviews").over(w_genre))
+                  .withColumn("share_of_genre_pct",
+                              F.round(F.col("num_reviews") / F.col("genre_total_reviews") * 100, 2)))
 
-    result = (joined
+    # assign every game to ONE genre: the genre where it has the largest share
+    #    (where it stands out most). Ties -> alphabetical genre, so it is deterministic.
+    w_game = Window.partitionBy("id").orderBy(F.desc("share_of_genre_pct"), "genre")
+    one_genre_per_game = (with_share
+                          .withColumn("g_rn", F.row_number().over(w_game))
+                          .where(F.col("g_rn") == 1)
+                          .drop("g_rn"))
+
+    # rank games inside their assigned genre -> each game appears exactly once
+    w_rank = Window.partitionBy("genre").orderBy(F.desc("num_reviews"), F.desc("avg_hours_played"))
+    result = (one_genre_per_game
               .withColumn("rank_in_genre", F.row_number().over(w_rank))
-              .withColumn("genre_total_reviews", F.sum("num_reviews").over(w_genre))
-              .withColumn("share_of_genre_pct",
-                          F.round(F.col("num_reviews") / F.col("genre_total_reviews") * 100, 2))
               .where(F.col("rank_in_genre") <= top_n)
               .orderBy("genre", "rank_in_genre"))
 
