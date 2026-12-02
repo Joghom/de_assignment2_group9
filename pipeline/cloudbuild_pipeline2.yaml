@@ -1,0 +1,74 @@
+# Pipeline 2 - best-value bundles per genre
+# create Dataproc cluster -> (optional) clean with pipeline 0 -> pipeline 2 -> delete cluster
+# Before running: upload pipeline0_clean.py and pipeline2_bundle_value.py to gs://<_SCRIPTS_BUCKET>/
+#   _SCRIPTS_BUCKET = bucket with the .py files, _DATA_REPO = data bucket (Spark temp storage)
+#   _RUN_CLEAN = 'true' runs pipeline 0 first so this trigger works on its own;
+#                set to 'false' if the *_clean tables are already up to date
+# Uses its own cluster name, so it can run at the same time as the pipeline 1 trigger.
+steps:
+  - id: create-cluster
+    name: 'gcr.io/cloud-builders/gcloud'
+    args:
+      - 'dataproc'
+      - 'clusters'
+      - 'create'
+      - '$_CLUSTER'
+      - '--region=$_REGION'
+      - '--enable-component-gateway'
+      - '--public-ip-address'
+      - '--master-machine-type=n4d-standard-2'
+      - '--master-boot-disk-type=hyperdisk-balanced'
+      - '--master-boot-disk-size=50'
+      - '--num-workers=2'
+      - '--worker-machine-type=n4d-standard-2'
+      - '--worker-boot-disk-type=hyperdisk-balanced'
+      - '--worker-boot-disk-size=50'
+      - '--image-version=3.0-ubuntu24'
+      - '--scopes=https://www.googleapis.com/auth/cloud-platform'
+      - '--max-idle=30m'
+      - '--project=$PROJECT_ID'
+
+  - id: pipeline-0-clean
+    name: 'gcr.io/cloud-builders/gcloud'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        if [ "$_RUN_CLEAN" = "true" ]; then
+          gcloud dataproc jobs submit pyspark gs://$_SCRIPTS_BUCKET/pipeline0_clean.py \
+            --cluster=$_CLUSTER --region=$_REGION -- \
+            --project_id=$PROJECT_ID --bucket=$_DATA_REPO --dataset=$_DATASET \
+          || { gcloud dataproc clusters delete $_CLUSTER --region=$_REGION --quiet; exit 1; }
+        else
+          echo "Skipping pipeline 0 (_RUN_CLEAN=$_RUN_CLEAN)"
+        fi
+
+  - id: pipeline-2
+    name: 'gcr.io/cloud-builders/gcloud'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        gcloud dataproc jobs submit pyspark gs://$_SCRIPTS_BUCKET/pipeline2_bundle_value.py \
+          --cluster=$_CLUSTER --region=$_REGION -- \
+          --project_id=$PROJECT_ID --bucket=$_DATA_REPO --dataset=$_DATASET --top_n=$_TOP_N \
+        || { gcloud dataproc clusters delete $_CLUSTER --region=$_REGION --quiet; exit 1; }
+
+  - id: delete-cluster
+    name: 'gcr.io/cloud-builders/gcloud'
+    args: ['dataproc', 'clusters', 'delete', '$_CLUSTER', '--region=$_REGION', '--quiet']
+
+substitutions:
+  _DATA_REPO: 'assign2_data'
+  _SCRIPTS_BUCKET: 'assign2_scripts'
+  _REGION: 'us-central1'
+  _DATASET: 'dataset'
+  _CLUSTER: 'cluster-steam-p2'
+  _TOP_N: '3'
+  _RUN_CLEAN: 'true'
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+  substitution_option: 'ALLOW_LOOSE'
+
+timeout: '2400s'
